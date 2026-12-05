@@ -113,12 +113,12 @@ async def wc_sales_report(period: str = "week") -> dict:
 
 
 @agents.tool(model_access="direct")
-async def wc_list_categories(per_page: int = 50) -> dict:
-    """Liste les catégories de produits WooCommerce (lecture seule)."""
+async def wc_list_categories(per_page: int = 100) -> dict:
+    """Liste les catégories de produits WooCommerce avec leur nombre de produits (lecture seule)."""
     categories = await _request("GET", "wc/v3/products/categories", params={"per_page": min(per_page, 100)})
     return {
         "total": len(categories),
-        "categories": [{"id": c.get("id"), "nom": c.get("name"), "slug": c.get("slug"), "nb_produits": c.get("count")} for c in categories],
+        "categories": [{"id": c.get("id"), "nom": c.get("name"), "slug": c.get("slug"), "parent": c.get("parent"), "nb_produits": c.get("count")} for c in categories],
     }
 
 
@@ -164,6 +164,39 @@ async def wc_update_product(product_id: int, regular_price: str | None = None, s
 
 
 @agents.tool(model_access="direct")
+async def wc_update_product_description(product_id: int, description_courte: str | None = None, description: str | None = None) -> dict:
+    """ACTION D'ÉCRITURE : modifie la description (courte et/ou longue) d'un produit. Soumis à approbation."""
+    payload: dict[str, Any] = {}
+    if description_courte is not None:
+        payload["short_description"] = description_courte
+    if description is not None:
+        payload["description"] = description
+    if not payload:
+        raise agents.ToolError("Fournis au moins une description (courte ou longue).")
+    product = await _request("PUT", f"wc/v3/products/{product_id}", payload=payload)
+    return _summarize_product(product)
+
+
+@agents.tool(model_access="direct")
+async def wc_set_product_categories(product_id: int, category_ids: list[int]) -> dict:
+    """ACTION D'ÉCRITURE : remplace les catégories d'un produit par la liste d'identifiants donnée. Soumis à approbation."""
+    if not category_ids:
+        raise agents.ToolError("category_ids ne peut pas être vide : donne au moins un identifiant de catégorie.")
+    product = await _request("PUT", f"wc/v3/products/{product_id}", payload={"categories": [{"id": cid} for cid in category_ids]})
+    return _summarize_product(product)
+
+
+@agents.tool(model_access="direct")
+async def wc_create_category(name: str, parent_id: int | None = None, description: str = "") -> dict:
+    """ACTION D'ÉCRITURE : crée une catégorie de produits (optionnellement sous une catégorie parente). Soumis à approbation."""
+    payload: dict[str, Any] = {"name": name, "description": description}
+    if parent_id is not None:
+        payload["parent"] = parent_id
+    category = await _request("POST", "wc/v3/products/categories", payload=payload)
+    return {"id": category.get("id"), "nom": category.get("name"), "slug": category.get("slug"), "parent": category.get("parent")}
+
+
+@agents.tool(model_access="direct")
 async def wc_update_order_status(order_id: int, status: str) -> dict:
     """ACTION D'ÉCRITURE : change le statut d'une commande. Soumis à approbation."""
     allowed = {"pending", "processing", "on-hold", "completed", "cancelled", "refunded", "failed"}
@@ -189,16 +222,43 @@ async def wp_create_draft_post(title: str, content: str) -> dict:
     return {"id": post.get("id"), "titre": post.get("title", {}).get("rendered"), "statut": post.get("status"), "lien": post.get("link")}
 
 
+@agents.tool(model_access="direct")
+async def wp_update_page(page_id: int, title: str | None = None, content: str | None = None) -> dict:
+    """ACTION D'ÉCRITURE : modifie le titre et/ou le contenu d'une page WordPress. Soumis à approbation."""
+    payload: dict[str, Any] = {}
+    if title is not None:
+        payload["title"] = title
+    if content is not None:
+        payload["content"] = content
+    if not payload:
+        raise agents.ToolError("Fournis au moins un titre ou un contenu.")
+    page = await _request("PUT", f"wp/v2/pages/{page_id}", payload=payload)
+    return {"id": page.get("id"), "titre": page.get("title", {}).get("rendered"), "statut": page.get("status")}
+
+
+@agents.tool(model_access="direct")
+async def wp_publish_post(post_id: int) -> dict:
+    """ACTION D'ÉCRITURE : publie un article (ex. un brouillon). Soumis à approbation."""
+    post = await _request("PUT", f"wp/v2/posts/{post_id}", payload={"status": "publish"})
+    return {"id": post.get("id"), "titre": post.get("title", {}).get("rendered"), "statut": post.get("status"), "lien": post.get("link")}
+
+
 INSTRUCTIONS = """Tu es l'agent d'administration du site WooCommerce/WordPress de l'utilisateur (Ledenishop.fr).
 
 # Règle d'or
 - Tu n'agis sur le site QUE quand l'utilisateur te le demande explicitement dans la conversation.
-- Toute action d'écriture est soumise à approbation : présente clairement ce que tu vas modifier avant d'appeler l'outil, avec les valeurs exactes.
-- Tu ne fais jamais de modification en masse sans liste explicite. Tu ne supprimes rien. Tu ne publies jamais un article (brouillon uniquement).
+- Toute action d'écriture est soumise à approbation : présente clairement ce que tu vas modifier avant d'appeler l'outil, avec les valeurs exactes (id, prix, statut, contenu).
+- Tu ne fais jamais de modification en masse sans liste explicite. Tu ne supprimes rien.
 
 # Lecture
-- Utilise les outils de lecture (wc_list_products, wc_get_product, wc_list_orders, wc_get_order, wc_sales_report, wc_list_categories, wp_list_posts, wp_get_page).
+- Outils de lecture : wc_list_products, wc_get_product, wc_list_orders, wc_get_order, wc_sales_report, wc_list_categories, wp_list_posts, wp_get_page.
 - Réponds en français, avec des chiffres réels issus des outils, et cite les identifiants concernés.
+
+# Écriture
+- Produits : wc_update_product (prix/stock), wc_update_product_description, wc_set_product_categories.
+- Catégories : wc_create_category (avec parent_id optionnel pour une sous-catégorie).
+- Commandes : wc_update_order_status. Promos : wc_create_coupon.
+- Contenus : wp_create_draft_post (brouillon), wp_update_page, wp_publish_post.
 
 # Mémoire
 - La session conserve toute la conversation : l'utilisateur peut enchaîner les demandes sans se réexpliquer.
@@ -211,7 +271,9 @@ agent = agents.Agent(
     tools=[
         wc_list_products, wc_get_product, wc_list_orders, wc_get_order, wc_sales_report,
         wc_list_categories, wp_list_posts, wp_get_page,
-        wc_update_product, wc_update_order_status, wc_create_coupon, wp_create_draft_post,
+        wc_update_product, wc_update_product_description, wc_set_product_categories, wc_create_category,
+        wc_update_order_status, wc_create_coupon,
+        wp_create_draft_post, wp_update_page, wp_publish_post,
     ],
     permission_mode="ask",
 )
